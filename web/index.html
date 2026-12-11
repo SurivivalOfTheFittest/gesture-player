@@ -1,0 +1,738 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Throwing Hands</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #2d1c2c;
+      --ink: #f0d6de;
+      --hint: #e4c6d2;
+      --gold: #edc967;
+    }
+    @font-face {
+      font-family: Mahifont;
+      src: url("../fonts/Mahifont-Regular.ttf") format("truetype");
+      font-display: swap;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: Mahifont, Palatino, "Palatino Linotype", Georgia, serif;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      outline: none;
+      touch-action: none;
+    }
+    #gate {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 0.75rem;
+      padding: 1.5rem;
+      text-align: center;
+      background: color-mix(in srgb, var(--bg) 88%, transparent);
+    }
+    #gate[hidden] { display: none; }
+    h1 {
+      margin: 0;
+      font-weight: 500;
+      font-size: clamp(2rem, 5vw, 3.2rem);
+      letter-spacing: 0.01em;
+    }
+    p { margin: 0; max-width: 36rem; color: var(--hint); font-size: 1.15rem; line-height: 1.45; }
+    #status { color: var(--gold); }
+    button {
+      margin-top: 0.6rem;
+      border: 0;
+      border-radius: 999px;
+      padding: 0.75rem 1.4rem;
+      background: var(--gold);
+      color: var(--bg);
+      font: inherit;
+      font-size: 1.1rem;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.6; cursor: progress; }
+    #player {
+      position: fixed;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      background: rgba(45, 28, 44, 0.78);
+    }
+    #player[hidden] { display: none; }
+    #player video {
+      width: min(92vw, 960px);
+      max-height: 80vh;
+      border-radius: 18px;
+      background: #241624;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="view" tabindex="0"></canvas>
+  <div id="player" hidden>
+    <video id="playback" controls playsinline></video>
+  </div>
+  <div id="gate">
+    <h1>Throwing Hands</h1>
+    <p>Left hand picks the chord. Right hand makes it louder, quieter, brighter, or an octave higher. REC downloads a take.</p>
+    <button id="start" type="button">Start camera</button>
+    <p id="status" hidden></p>
+  </div>
+  <script type="module">
+    import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21";
+    import { drawDecor, drawText, fitSize, goldRing, loadLookFont, measure, star } from "./look.js";
+    import { chordLine, createBoard, music, slotValid } from "./music.js";
+    import { createRecorder, downloadTake } from "./record.js?v=2";
+    import { createSynth } from "./synth.js";
+    import { listTakes, saveTake, thumbBlob } from "./takes.js";
+
+    const BONES = [
+      [0, 1], [1, 2], [2, 3], [3, 4],
+      [0, 5], [5, 6], [6, 7], [7, 8],
+      [0, 9], [9, 10], [10, 11], [11, 12],
+      [0, 13], [13, 14], [14, 15], [15, 16],
+      [0, 17], [17, 18], [18, 19], [19, 20],
+      [5, 9], [9, 13], [13, 17],
+    ];
+    const HINTS = ["right hand", "up = louder", "down = quieter", "tilt = brighter / darker", "thumb out = octave up"];
+    const WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/wasm";
+    const LOCAL_MODEL = new URL("../models/hand_landmarker.task", import.meta.url).href;
+    const REMOTE_MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+    const INK = "#f0d6de";
+    const HINT = "#e4c6d2";
+    const MUTED = "#b47a96";
+    const PLAY = "#ffe8c8";
+    const FILL = "#3a2438";
+    const GOLD = "#f7ef8a";
+    const GOLD_DIM = "#926f34";
+
+    const view = document.querySelector("#view");
+    const ctx = view.getContext("2d");
+    const gate = document.querySelector("#gate");
+    const startBtn = document.querySelector("#start");
+    const statusEl = document.querySelector("#status");
+    const player = document.querySelector("#player");
+    const playback = document.querySelector("#playback");
+    const mirror = document.createElement("canvas");
+    const mctx = mirror.getContext("2d", { willReadFrequently: true });
+    const video = document.createElement("video");
+    video.playsInline = true;
+    video.muted = true;
+    const board = createBoard();
+
+    let landmarker = null;
+    let audio = null;
+    let synth = null;
+    let recorder = null;
+    let recRect = null;
+    let recNote = "";
+    let recBusy = false;
+    let folderOpen = false;
+    let folderRect = null;
+    let thumbHits = [];
+    let library = [];
+    let running = false;
+    let lastTs = -1;
+    let leftHand = null;
+    let rightHand = null;
+    let hit = null;
+
+    function say(text) {
+      statusEl.hidden = !text;
+      statusEl.textContent = text || "";
+    }
+
+    async function makeLandmarker(modelPath, delegate) {
+      const vision = await FilesetResolver.forVisionTasks(WASM);
+      return HandLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: modelPath, delegate },
+        runningMode: "VIDEO",
+        numHands: 2,
+        minHandDetectionConfidence: 0.55,
+        minTrackingConfidence: 0.5,
+      });
+    }
+
+    async function loadLandmarker() {
+      let lastError = null;
+      for (const modelPath of [LOCAL_MODEL, REMOTE_MODEL]) {
+        for (const delegate of ["GPU", "CPU"]) {
+          try {
+            return await makeLandmarker(modelPath, delegate);
+          } catch (err) {
+            lastError = err;
+          }
+        }
+      }
+      throw lastError || new Error("Hand tracking failed to load");
+    }
+
+    function resize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(1, Math.floor(view.clientWidth * dpr));
+      const h = Math.max(1, Math.floor(view.clientHeight * dpr));
+      if (view.width !== w || view.height !== h) {
+        view.width = w;
+        view.height = h;
+      }
+    }
+
+    function layout(videoW, videoH) {
+      const W = view.width;
+      const H = view.height;
+      const s = Math.min(W / 1280, H / 860);
+      const shown = board.visible();
+      const n = Math.max(shown.length, 1);
+      let d = 108 * s;
+      let gap = Math.max(12, 22 * s);
+      const titleH = 52 * s;
+      const hintH = 28 * s;
+      const pad = 16 * s;
+      const camGap = 52 * s;
+      const gutter = Math.min(Math.max(168, 200 * s), W * 0.22);
+      const top = Math.max(10, 14 * s);
+      const maxRow = W - 48 * Math.max(s, 0.5);
+      if (n * d + (n - 1) * gap > maxRow) d = Math.max(36, (maxRow - (n - 1) * gap) / n);
+      const bottom = titleH + d + hintH + pad + camGap;
+      const side = Math.max(8, 10 * s);
+      const menuEdge = gutter - 6 * s;
+      const maxW = Math.max(2, W - side - menuEdge - side);
+      const maxH = Math.max(2, H - top - bottom);
+      const scale = Math.min(maxW / videoW, maxH / videoH);
+      const cw = Math.max(2, videoW * scale);
+      const ch = Math.max(2, videoH * scale);
+      const cam = {
+        x: menuEdge + side + Math.max(0, maxW - cw) / 2,
+        y: top,
+        w: cw,
+        h: ch,
+        r: Math.max(8, 22 * s),
+      };
+      const total = n * d + (n - 1) * gap;
+      const x0 = (W - total) / 2;
+      const midY = cam.y + cam.h + camGap + titleH + d / 2;
+      const circles = shown.map((slot, k) => ({
+        slot,
+        x: x0 + k * (d + gap) + d / 2,
+        y: midY,
+        r: d / 2,
+      }));
+      const titleSize = 42 * s;
+      const titleW = measure(ctx, "Enter chords below", titleSize, 600);
+      return {
+        s,
+        gutter,
+        top,
+        cam,
+        circles,
+        title: {
+          x: (W - titleW) / 2,
+          y: cam.y + cam.h + camGap + 8 * s,
+          w: titleW,
+          h: titleSize + 8 * s,
+        },
+        hintY: H - 18 * s,
+      };
+    }
+
+    function roundRect(x, y, w, h, r) {
+      const radius = Math.max(0, Math.min(r, w / 2, h / 2));
+      ctx.beginPath();
+      ctx.moveTo(x + radius, y);
+      ctx.arcTo(x + w, y, x + w, y + h, radius);
+      ctx.arcTo(x + w, y + h, x, y + h, radius);
+      ctx.arcTo(x, y + h, x, y, radius);
+      ctx.arcTo(x, y, x + w, y, radius);
+      ctx.closePath();
+    }
+
+    function drawHand(pts, cam) {
+      const xOf = (p) => cam.x + p.x * cam.w;
+      const yOf = (p) => cam.y + p.y * cam.h;
+      ctx.strokeStyle = "#f0f0f0";
+      ctx.fillStyle = "#f4f4f4";
+      ctx.lineWidth = Math.max(1.5, cam.w / 420);
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      for (const [a, b] of BONES) {
+        ctx.beginPath();
+        ctx.moveTo(xOf(pts[a]), yOf(pts[a]));
+        ctx.lineTo(xOf(pts[b]), yOf(pts[b]));
+        ctx.stroke();
+      }
+      const r = Math.max(2.5, cam.w / 180);
+      for (const p of pts) {
+        ctx.beginPath();
+        ctx.arc(xOf(p), yOf(p), r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    function panelChrome(panelX, panelY, panelW, panelH, s) {
+      const folderH = Math.max(48, 68 * s);
+      const recH = Math.max(32, 40 * s);
+      const gap = 10 * s;
+      const x = panelX + 12 * s;
+      const w = Math.max(20, panelW - 24 * s);
+      const folder = { x, y: panelY + panelH - folderH - 12 * s, w, h: folderH };
+      const rec = { x, y: folder.y - gap - recH, w, h: recH };
+      return { folder, rec };
+    }
+
+    function drawRec(rect, s) {
+      recRect = rect;
+      ctx.fillStyle = recorder?.active ? "#ae8625" : "#d2ac47";
+      roundRect(rect.x, rect.y, rect.w, rect.h, Math.max(8, 16 * s));
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(rect.x + 18 * s, rect.y + rect.h / 2, Math.max(5, 7 * s), 0, Math.PI * 2);
+      ctx.fillStyle = "#e23b3b";
+      ctx.fill();
+      drawText(ctx, recorder?.active ? "STOP" : "REC", rect.x + 32 * s, rect.y + rect.h / 2, Math.max(14, 18 * s), "#2d1c2c", {
+        baseline: "middle", weight: 600, shadow: false,
+      });
+      if (recNote) {
+        drawText(ctx, recNote, rect.x, rect.y - 6 * s, Math.max(12, 14 * s), HINT, { baseline: "bottom" });
+      }
+    }
+
+    function drawFolder(rect, s) {
+      folderRect = rect;
+      const tabH = Math.max(12, rect.h * 0.28);
+      const tabW = Math.min(rect.w * 0.5, rect.w - 18);
+      const bodyY = rect.y + tabH;
+      const radius = Math.max(8, 14 * s);
+      ctx.fillStyle = folderOpen ? "#f7ef8a" : "#edc967";
+      roundRect(rect.x, bodyY, rect.w, rect.h - tabH, radius);
+      ctx.fill();
+      ctx.fillStyle = folderOpen ? "#edc967" : "#ae8625";
+      ctx.fillRect(rect.x, rect.y, tabW, tabH + radius);
+      ctx.fillStyle = folderOpen ? "#f7ef8a" : "#edc967";
+      ctx.fillRect(rect.x, bodyY, tabW, radius);
+      star(ctx, rect.x + tabW / 2, rect.y + tabH / 2, Math.max(4, tabH * 0.28), "#f7ef8a");
+      const label = "recordings";
+      const count = library.length ? String(library.length) : "";
+      let size = Math.max(12, 16 * s);
+      const room = rect.w - 24 * s;
+      while (size > 10 && measure(ctx, label, size, 600) + (count ? measure(ctx, count, size, 600) + 10 * s : 0) > room) size *= 0.9;
+      const mid = bodyY + (rect.y + rect.h - bodyY) / 2;
+      drawText(ctx, label, rect.x + 12 * s, mid, size, "#2d1c2c", { baseline: "middle", weight: 600, shadow: false });
+      if (count) {
+        drawText(ctx, count, rect.x + rect.w - 12 * s, mid, size, "#2d1c2c", {
+          align: "right", baseline: "middle", weight: 600, shadow: false,
+        });
+      }
+    }
+
+    function drawShelf(cam, s) {
+      thumbHits = [];
+      const pad = Math.max(6, 8 * s);
+      const thumbW = Math.max(64, 96 * s);
+      const thumbH = Math.max(36, 54 * s);
+      const labelH = Math.max(14, 18 * s);
+      const gap = Math.max(6, 8 * s);
+      const inner = cam.w - 16 * s;
+      let fit = 0;
+      while (fit < 5 && pad * 2 + (fit + 1) * thumbW + fit * gap <= inner) fit += 1;
+      const extra = Math.max(0, library.length - fit);
+      const show = library.slice(0, extra ? Math.max(0, fit - 1) : Math.min(library.length, fit));
+      const cells = Math.max(1, show.length + (extra ? 1 : 0));
+      const width = pad * 2 + cells * thumbW + (cells - 1) * gap;
+      const barW = Math.min(cam.w - 16 * s, Math.max(width, 180 * s));
+      const barH = library.length ? pad * 2 + thumbH + labelH : Math.max(36, 48 * s);
+      const x = cam.x + 8 * s;
+      const y = cam.y + cam.h - barH - 10 * s;
+      ctx.fillStyle = FILL;
+      roundRect(x, y, barW, barH, Math.max(8, 16 * s));
+      ctx.fill();
+      if (!library.length) {
+        star(ctx, x + 22 * s, y + barH / 2, Math.max(5, 7 * s), "#d2ac47");
+        drawText(ctx, "no recordings yet", x + 36 * s, y + barH / 2, Math.max(13, 16 * s), INK, { baseline: "middle" });
+        return;
+      }
+      let ox = x + pad;
+      const oy = y + pad;
+      for (const take of show) {
+        ctx.save();
+        roundRect(ox, oy, thumbW, thumbH, Math.max(6, 8 * s));
+        ctx.clip();
+        if (take.image && take.image.complete && take.image.naturalWidth) ctx.drawImage(take.image, ox, oy, thumbW, thumbH);
+        else {
+          ctx.fillStyle = "#241624";
+          ctx.fillRect(ox, oy, thumbW, thumbH);
+        }
+        ctx.restore();
+        ctx.strokeStyle = "#926f34";
+        ctx.lineWidth = 2;
+        roundRect(ox, oy, thumbW, thumbH, Math.max(6, 8 * s));
+        ctx.stroke();
+        drawText(ctx, take.label, ox + thumbW / 2, oy + thumbH + labelH * 0.72, Math.max(11, 13 * s), INK, { align: "center" });
+        thumbHits.push({ take, x: ox, y: oy, w: thumbW, h: thumbH + labelH });
+        ox += thumbW + gap;
+      }
+      if (extra) {
+        ctx.fillStyle = "#edc967";
+        roundRect(ox, oy, thumbW, thumbH, Math.max(6, 8 * s));
+        ctx.fill();
+        drawText(ctx, `+${extra}`, ox + thumbW / 2, oy + thumbH / 2, Math.max(16, 20 * s), "#2d1c2c", {
+          align: "center", baseline: "middle", weight: 600, shadow: false,
+        });
+      }
+    }
+
+    function paint(gesture) {
+      const vw = video.videoWidth || 1280;
+      const vh = video.videoHeight || 720;
+      const lay = layout(vw, vh);
+      hit = lay;
+      const { s, cam } = lay;
+      const shown = board.visible();
+      const panelX = Math.max(8, 10 * s);
+      const panelW = Math.max(40, lay.gutter - panelX - 6 * s);
+      const panelY = cam.y;
+      const panelH = view.height - cam.y - lay.top;
+      const chrome = panelChrome(panelX, panelY, panelW, panelH, s);
+      const row = lay.circles.length ? {
+        left: lay.circles[0].x - lay.circles[0].r - 16,
+        top: lay.circles[0].y - lay.circles[0].r - 10,
+        right: lay.circles[lay.circles.length - 1].x + lay.circles[lay.circles.length - 1].r + 16,
+        bottom: lay.circles[0].y + lay.circles[0].r + 12,
+      } : null;
+      const blocked = [
+        [panelX - 8, panelY - 8, panelX + panelW + 8, panelY + panelH + 8],
+        [cam.x - 16, cam.y - 16, cam.x + cam.w + 16, cam.y + cam.h + 16],
+        [lay.title.x - 12, lay.title.y - 8, lay.title.x + lay.title.w + 12, lay.title.y + lay.title.h + 8],
+        [0, lay.hintY - 28 * s, view.width, view.height],
+      ];
+      if (row) blocked.push([row.left, row.top, row.right, row.bottom]);
+      drawDecor(ctx, view.width, view.height, blocked);
+
+      ctx.save();
+      roundRect(panelX, panelY, panelW, panelH, Math.max(8, 22 * s));
+      ctx.fillStyle = FILL;
+      ctx.fill();
+      ctx.clip();
+
+      const lines = shown.map((slot, k) => chordLine(k, shown.length, board.slots[slot].trim() || String(slot + 1)));
+      let body = 25 * s;
+      const widest = Math.max(...lines.map((line) => measure(ctx, line, body, 500)), 40);
+      if (widest > panelW - 28 * s) body *= (panelW - 28 * s) / widest;
+      let y = panelY + 16 * s;
+      const textStop = chrome.rec.y - 8 * s;
+      lines.forEach((line, k) => {
+        if (y > textStop) return;
+        const on = gesture.index === shown[k] + 1;
+        drawText(ctx, line, panelX + 14 * s, y, body, on ? PLAY : INK, { baseline: "top", weight: on ? 600 : 500 });
+        y += body * 1.35;
+      });
+      y += 8 * s;
+      const sub = Math.max(12, body * 0.78);
+      for (const line of [...HINTS, "Q = quit"]) {
+        if (y > textStop) break;
+        drawText(ctx, line, panelX + 14 * s, y, sub, HINT, { baseline: "top" });
+        y += sub * 1.35;
+      }
+      drawRec(chrome.rec, s);
+      drawFolder(chrome.folder, s);
+      ctx.restore();
+
+      ctx.save();
+      roundRect(cam.x, cam.y, cam.w, cam.h, cam.r);
+      ctx.clip();
+      if (video.readyState >= 2) ctx.drawImage(mirror, cam.x, cam.y, cam.w, cam.h);
+      else {
+        ctx.fillStyle = "#241624";
+        ctx.fillRect(cam.x, cam.y, cam.w, cam.h);
+      }
+      ctx.restore();
+      if (leftHand) drawHand(leftHand, cam);
+      if (rightHand) drawHand(rightHand, cam);
+
+      if (folderOpen) drawShelf(cam, s);
+      else {
+        thumbHits = [];
+        const caption = gesture.playing ? gesture.note : "waiting for your hands...";
+        const captionSize = (gesture.playing ? 60 : 26) * s;
+        drawText(ctx, caption, cam.x + cam.w / 2, cam.y + cam.h - 22 * s, captionSize, INK, {
+          align: "center", weight: gesture.playing ? 600 : 500,
+        });
+      }
+
+      drawText(ctx, "Enter chords below", lay.title.x, lay.title.y, 42 * s, INK, { baseline: "top", weight: 600 });
+
+      const blink = board.editing && Math.floor(performance.now() / 500) % 2 === 0;
+      for (const circle of lay.circles) {
+        const live = gesture.index === circle.slot + 1;
+        const focus = board.selected === circle.slot;
+        ctx.beginPath();
+        ctx.arc(circle.x, circle.y, circle.r, 0, Math.PI * 2);
+        ctx.fillStyle = FILL;
+        ctx.fill();
+        goldRing(ctx, circle.x, circle.y, circle.r, live || focus ? Math.max(4, 6 * s) : Math.max(3, 4 * s), live);
+        const raw = board.slots[circle.slot];
+        let label = raw;
+        if (focus && blink) label += "|";
+        if (raw.trim()) {
+          drawText(ctx, String(circle.slot + 1), circle.x, circle.y - circle.r * 0.46, 16 * s, MUTED, { align: "center", baseline: "middle" });
+          const size = fitSize(ctx, label, circle.r * 1.7, 32 * s, 600);
+          drawText(ctx, label, circle.x, circle.y + circle.r * 0.08, size, slotValid(raw) ? INK : "#d25a5a", {
+            align: "center", baseline: "middle", weight: 600,
+          });
+        } else {
+          const shownLabel = label || String(circle.slot + 1);
+          drawText(ctx, shownLabel, circle.x, circle.y, 46 * s, focus ? "#f7ef8a" : MUTED, {
+            align: "center", baseline: "middle", weight: focus && label ? 600 : 500,
+          });
+        }
+      }
+
+      drawText(ctx, "space / right arrow = next    Enter hides empty", view.width / 2, lay.hintY, 21 * s, HINT, { align: "center" });
+    }
+
+
+    function handsFrom(result) {
+      let left = null;
+      let right = null;
+      const labels = result.handednesses || result.handedness || [];
+      const points = result.landmarks || [];
+      for (let i = 0; i < points.length; i += 1) {
+        const raw = labels[i]?.[0]?.categoryName || labels[i]?.categories?.[0]?.categoryName || "Left";
+        if (raw === "Right") left = points[i];
+        else right = points[i];
+      }
+      return { left, right };
+    }
+
+    function frame() {
+      if (!running) return;
+      resize();
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      if (vw && vh && landmarker) {
+        if (mirror.width !== vw || mirror.height !== vh) {
+          mirror.width = vw;
+          mirror.height = vh;
+        }
+        mctx.setTransform(-1, 0, 0, 1, vw, 0);
+        mctx.drawImage(video, 0, 0, vw, vh);
+        mctx.setTransform(1, 0, 0, 1, 0, 0);
+        let ts = performance.now();
+        if (ts <= lastTs) ts = lastTs + 1;
+        lastTs = ts;
+        try {
+          const found = handsFrom(landmarker.detectForVideo(mirror, ts));
+          leftHand = found.left;
+          rightHand = found.right;
+        } catch (err) {
+          console.error(err);
+        }
+      }
+      const gesture = music(leftHand, rightHand, board.slots, board.visible());
+      if (synth && player.hidden) synth.setChord(gesture.playing ? gesture.freqs : [], gesture.playing ? gesture.volume : 0, gesture.cutoff);
+      paint(gesture);
+      if (recorder?.active) recorder.draw(view);
+      requestAnimationFrame(frame);
+    }
+
+    function stopCamera() {
+      const stream = video.srcObject;
+      if (!stream) return;
+      for (const track of stream.getTracks()) track.stop();
+      video.srcObject = null;
+    }
+
+    function remember(take) {
+      if (take.thumb && !take.image) {
+        take.thumbUrl = URL.createObjectURL(take.thumb);
+        const image = new Image();
+        image.src = take.thumbUrl;
+        take.image = image;
+      }
+      return take;
+    }
+
+    function playTake(take) {
+      if (!take.blob) return;
+      if (!take.playUrl) take.playUrl = URL.createObjectURL(take.blob);
+      player.hidden = false;
+      playback.src = take.playUrl;
+      playback.play().catch(() => {});
+      synth?.silence();
+    }
+
+    function closePlayer() {
+      playback.pause();
+      playback.removeAttribute("src");
+      playback.load();
+      player.hidden = true;
+    }
+
+    async function finishTake() {
+      if (!recorder?.active && !recBusy) return;
+      const thumb = await thumbBlob(view);
+      const blob = await recorder.stop();
+      if (!blob) {
+        recNote = "";
+        return;
+      }
+      downloadTake(blob);
+      try {
+        library.unshift(remember(await saveTake(blob, thumb)));
+        folderOpen = true;
+      } catch (err) {
+        console.error(err);
+      }
+      recNote = "saved";
+      setTimeout(() => {
+        if (recNote === "saved") recNote = "";
+      }, 2500);
+    }
+
+    async function quit() {
+      if (recorder?.active) await finishTake();
+      running = false;
+      synth?.silence();
+      stopCamera();
+      leftHand = null;
+      rightHand = null;
+      gate.hidden = false;
+      startBtn.disabled = false;
+      say("");
+    }
+
+    async function toggleRec() {
+      if (!recorder || recBusy) return;
+      recBusy = true;
+      try {
+        if (recorder.active) {
+          await finishTake();
+          return;
+        }
+        recNote = "";
+        const result = await recorder.start(view);
+        recNote = result.mic ? "" : "mic off — chords only";
+      } catch (err) {
+        console.error(err);
+        recNote = "could not record";
+      } finally {
+        recBusy = false;
+      }
+    }
+
+    async function start() {
+      startBtn.disabled = true;
+      say("Starting…");
+      try {
+        if (!audio) {
+          audio = new AudioContext();
+          synth = createSynth(audio);
+          recorder = createRecorder(audio, synth.output);
+        }
+        await audio.resume();
+        say("Loading hand tracking…");
+        if (!landmarker) landmarker = await loadLandmarker();
+        if (!video.srcObject) {
+          say("Allow the camera when the browser asks.");
+          video.srcObject = await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
+          });
+          await video.play();
+        }
+        gate.hidden = true;
+        say("");
+        view.focus();
+        if (!running) {
+          running = true;
+          resize();
+          requestAnimationFrame(frame);
+        }
+      } catch (err) {
+        console.error(err);
+        const denied = err && (err.name === "NotAllowedError" || err.name === "SecurityError");
+        say(denied
+          ? "Camera is blocked. Allow it for this page, then press Start again."
+          : "Could not start the camera or hand tracking. Press Start again.");
+        startBtn.disabled = false;
+      }
+    }
+
+    function canvasPoint(event) {
+      const rect = view.getBoundingClientRect();
+      return {
+        x: (event.clientX - rect.left) * (view.width / rect.width),
+        y: (event.clientY - rect.top) * (view.height / rect.height),
+      };
+    }
+
+    view.addEventListener("pointerdown", (event) => {
+      if (!running || !hit) return;
+      view.focus();
+      const p = canvasPoint(event);
+      for (const hitThumb of thumbHits) {
+        if (p.x >= hitThumb.x && p.x <= hitThumb.x + hitThumb.w && p.y >= hitThumb.y && p.y <= hitThumb.y + hitThumb.h) {
+          playTake(hitThumb.take);
+          return;
+        }
+      }
+      if (folderRect && p.x >= folderRect.x && p.x <= folderRect.x + folderRect.w && p.y >= folderRect.y && p.y <= folderRect.y + folderRect.h) {
+        folderOpen = !folderOpen;
+        return;
+      }
+      if (recRect && p.x >= recRect.x && p.x <= recRect.x + recRect.w && p.y >= recRect.y && p.y <= recRect.y + recRect.h) {
+        toggleRec();
+        return;
+      }
+      const title = hit.title;
+      if (p.x >= title.x && p.x <= title.x + title.w && p.y >= title.y && p.y <= title.y + title.h) {
+        board.clickTitle();
+        return;
+      }
+      for (const circle of hit.circles) {
+        const dx = p.x - circle.x;
+        const dy = p.y - circle.y;
+        if (dx * dx + dy * dy <= circle.r * circle.r) {
+          board.clickCircle(circle.slot);
+          return;
+        }
+      }
+    });
+
+    window.addEventListener("keydown", (event) => {
+      if (!running) return;
+      const action = board.handleKey(event);
+      if (!action) return;
+      event.preventDefault();
+      if (action === "quit") quit();
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) synth?.silence();
+    });
+    player.addEventListener("pointerdown", (event) => {
+      if (event.target === player) closePlayer();
+    });
+    listTakes().then((rows) => {
+      library = rows.map(remember);
+    }).catch(() => {});
+    loadLookFont();
+    window.addEventListener("resize", resize);
+    startBtn.addEventListener("click", start);
+    resize();
+  </script>
+</body>
+</html>
