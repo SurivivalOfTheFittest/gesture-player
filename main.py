@@ -16,7 +16,7 @@ except ImportError:
     print("Missing packages. Run:  ./run.sh", file=sys.stderr)
     raise SystemExit(1)
 
-from src.clip import Clip
+from src.clip import Clip, open_take
 from src.devices import (
     LiveCam, find_camera, find_loopback, find_microphone, find_speakers,
     list_devices, open_camera, sample_rate,
@@ -59,7 +59,7 @@ def main() -> int:
     sr = sample_rate(speakers)
     print(f"Output [{speakers}]  Camera [{camera}]  {sr} Hz")
     print("Click a circle, or press space / right arrow for the next. Enter hides empty. Q = quit.")
-    print("REC in the left panel records the window, chords, and singing into recordings/.")
+    print("REC saves a recording. The gold folder opens it, with a small picture of each one.")
     if tap is not None:
         print("Cmd+Shift+5 still works: Options → Microphone → BlackHole 2ch.\n")
     else:
@@ -100,6 +100,7 @@ def main() -> int:
         path = clip.stop(chunks or [], sr)
         if path:
             print(f"Saved {path}")
+            hands.folder_open = True
 
     def toggle_rec() -> None:
         if clip.active:
@@ -112,8 +113,11 @@ def main() -> int:
         print("Recording… click STOP when you are done.")
 
     def on_click(event: tk.Event) -> None:
-        if hands.click(event.x, event.y) == "rec":
+        action = hands.click(event.x, event.y)
+        if action == "rec":
             toggle_rec()
+        elif action == "play":
+            open_take(hands.play_path)
 
     def on_key(event: tk.Event) -> None:
         keys.append(_key(event))

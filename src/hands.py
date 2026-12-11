@@ -14,6 +14,7 @@ from mediapipe.tasks.python import vision
 from mediapipe.tasks.python.core import base_options as base_options_module
 from mediapipe.tasks.python.vision import hand_landmarker
 
+from src.clip import list_takes
 from src.synth import midi_to_hz
 from src.ui import compose
 
@@ -90,6 +91,11 @@ class Hands:
         self.box_rects: list[tuple[int, int, int, int]] = [(0, 0, 0, 0)] * 6
         self.title_rect = (0, 0, 0, 0)
         self.rec_rect = (0, 0, 0, 0)
+        self.folder_rect = (0, 0, 0, 0)
+        self.thumb_rects: list[tuple[int, int, int, int]] = []
+        self.take_paths: list[str] = []
+        self.folder_open = False
+        self.play_path = ""
         self._left = self._right = None
         self._pending = None
         self._dlock = threading.Lock()
@@ -114,8 +120,17 @@ class Hands:
 
     def click(self, x: int, y: int) -> str:
         rx1, ry1, rx2, ry2 = self.rec_rect
-        if rx1 <= x <= rx2 and ry1 <= y <= ry2:
+        if rx2 > rx1 and rx1 <= x <= rx2 and ry1 <= y <= ry2:
             return "rec"
+        fx1, fy1, fx2, fy2 = self.folder_rect
+        if fx2 > fx1 and fx1 <= x <= fx2 and fy1 <= y <= fy2:
+            self.folder_open = not self.folder_open
+            return "folder"
+        for rect, path in zip(self.thumb_rects, self.take_paths):
+            x1, y1, x2, y2 = rect
+            if x2 > x1 and x1 <= x <= x2 and y1 <= y <= y2 and path:
+                self.play_path = path
+                return "play"
         tx1, ty1, tx2, ty2 = self.title_rect
         if tx1 <= x <= tx2 and ty1 <= y <= ty2:
             self.locked, self.editing, self.extra = False, True, []
@@ -221,8 +236,10 @@ class Hands:
         if self._right:
             _hand(frame, self._right)
         valid = [not s.strip() or parse_one(s) is not None for s in self.slots]
-        canvas, self.box_rects, self.title_rect, self.rec_rect = compose(
+        takes = list_takes(self.folder_open)
+        canvas, self.box_rects, self.title_rect, self.rec_rect, self.folder_rect, self.thumb_rects, self.take_paths = compose(
             frame, g, self.slots, self.selected, self.editing, valid, shown, size, rec,
+            self.folder_open, takes,
         )
         return canvas, g
 

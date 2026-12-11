@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import queue
+import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import wave
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -145,3 +149,99 @@ class Clip:
                     continue
         print(f"Could not mux audio into the movie. Video is {raw}, sound is {wav}.")
         return raw
+
+
+@dataclass
+class Take:
+    path: str
+    label: str
+    thumb: np.ndarray | None = None
+
+
+_THUMBS: dict[tuple, np.ndarray] = {}
+_STAMP = re.compile(r"(\d{8})_(\d{6})$")
+
+
+def _take_label(path: Path) -> str:
+    found = _STAMP.search(path.stem)
+    if found:
+        year, month, day = int(found.group(1)[:4]), int(found.group(1)[4:6]), int(found.group(1)[6:8])
+        hour, minute = int(found.group(2)[:2]), found.group(2)[2:4]
+    else:
+        try:
+            stamp = datetime.fromtimestamp(path.stat().st_mtime)
+        except OSError:
+            return "take"
+        year, month, day = stamp.year, stamp.month, stamp.day
+        hour, minute = stamp.hour, f"{stamp.minute:02d}"
+    clock = f"{hour % 12 or 12}:{minute}{'a' if hour < 12 else 'p'}"
+    now = datetime.now()
+    if (year, month, day) == (now.year, now.month, now.day):
+        return clock
+    return f"{month}/{day} {clock}"
+
+
+def _thumbnail(path: Path, size: tuple[int, int]) -> np.ndarray | None:
+    try:
+        key = (str(path), path.stat().st_mtime_ns, size)
+    except OSError:
+        return None
+    cached = _THUMBS.get(key)
+    if cached is not None:
+        return cached
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        return None
+    frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    if frames > 6:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, frames // 3)
+    ok, frame = cap.read()
+    if not ok or frame is None:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        ok, frame = cap.read()
+    cap.release()
+    if not ok or frame is None or frame.size == 0:
+        return None
+    thumb = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+    if len(_THUMBS) > 48:
+        _THUMBS.clear()
+    _THUMBS[key] = thumb
+    return thumb
+
+
+def list_takes(with_thumbs: bool = False, root: Path | None = None) -> list[Take]:
+    folder = root or RECORDINGS
+    if not folder.is_dir():
+        return []
+    files = []
+    for path in folder.glob("*.mp4"):
+        if not path.is_file() or path.name.endswith(".tmp.mp4"):
+            continue
+        try:
+            files.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    files.sort(reverse=True)
+    takes = []
+    for index, (_, path) in enumerate(files):
+        thumb = _thumbnail(path, (192, 108)) if with_thumbs and index < 5 else None
+        takes.append(Take(str(path), _take_label(path), thumb))
+    return takes
+
+
+def open_take(path: str | Path) -> None:
+    target = Path(path).resolve()
+    root = RECORDINGS.resolve()
+    if target != root and root not in target.parents:
+        return
+    if not target.exists():
+        return
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", str(target)])
+        elif sys.platform == "win32":
+            os.startfile(str(target))
+        else:
+            subprocess.Popen(["xdg-open", str(target)])
+    except OSError as exc:
+        print(f"Could not open {target}: {exc}")

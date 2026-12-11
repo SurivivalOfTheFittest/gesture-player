@@ -14,7 +14,6 @@ BG = (0x2C, 0x1C, 0x2D)  # #2D1C2C
 INK = (0xDE, 0xD6, 0xF0)  # #F0D6DE
 MUTED = (0x96, 0x7A, 0xB4)  # #B47A96
 HINT = (0xD2, 0xC6, 0xE4)  # #E4C6D2
-STROKE = (0xB4, 0xA3, 0xC9)  # #C9A3B4
 PLAY = (0xC8, 0xE8, 0xFF)  # #FFE8C8
 FILL = (0x38, 0x24, 0x3A)  # #3A2438
 HINTS = (
@@ -49,6 +48,10 @@ SWIRL_DIM = _hex("#926F34")
 REC_FILL = _hex("#D2AC47")
 REC_FILL_LIVE = _hex("#AE8625")
 REC_DOT = _hex("#E23B3B")
+FOLDER = _hex("#EDC967")
+FOLDER_LIT = _hex("#F7EF8A")
+FOLDER_TAB = _hex("#AE8625")
+FOLDER_EDGE = _hex("#926F34")
 
 
 def _font(px: int, fallback: bool = False):
@@ -120,7 +123,7 @@ def _flush(canvas: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
 
 
-def compose(cam, gesture, slots: list[str], selected: int, editing: bool, valid: list[bool] | None = None, visible: list[int] | None = None, size: tuple[int, int] = (1280, 860), rec: bool = False):
+def compose(cam, gesture, slots: list[str], selected: int, editing: bool, valid: list[bool] | None = None, visible: list[int] | None = None, size: tuple[int, int] = (1280, 860), rec: bool = False, folder_open: bool = False, takes: list | None = None):
     _PENDING.clear()
     W, H = max(int(size[0]), 400), max(int(size[1]), 300)
     s = min(W / 1280, H / 860)
@@ -143,25 +146,30 @@ def compose(cam, gesture, slots: list[str], selected: int, editing: bool, valid:
     bottom = title_h + d + hint_h + pad + cam_gap
     gutter = min(int(max(168, 200 * s)), int(W * 0.24))
     top = int(max(10, 14 * s))
-    right = int(max(12, 18 * s))
-    max_w = max(2, W - gutter - right)
+    side = int(max(8, 10 * s))
+    menu_edge = gutter - int(6 * s)
+    max_w = max(2, W - side - menu_edge - side)
     max_h = max(2, H - top - bottom)
-
     ch0, cw0 = cam.shape[:2]
+    want_h = max(2, int(round(ch0 * max_w / max(cw0, 1))))
+    spare = cam_gap - int(max(12, 16 * s))
+    if want_h > max_h and spare > 0:
+        give = min(want_h - max_h, spare)
+        cam_gap -= give
+        bottom -= give
+        max_h += give
     scale = min(max_w / cw0, max_h / ch0)
     cw, ch = max(2, int(cw0 * scale)), max(2, int(ch0 * scale))
     cam = cv2.resize(cam, (cw, ch), interpolation=cv2.INTER_LINEAR)
-    cx = gutter + (max_w - cw) // 2
+    cx = menu_edge + side + max(0, max_w - cw) // 2
     cy = top
     cam_bottom = cy + ch
 
     row_w = n * d + (n - 1) * gap
-    g_step, g_extra, g_gap = int(30 * s), int(22 * s), int(16 * s)
-    guide_h = int(32 * s) + n * g_step + 2 * g_gap + 6 * g_extra + int(48 * s)
-    title_y = cam_bottom + cam_gap + int(10 * s)
+    title_y = cam_bottom + cam_gap + int(34 * s)
     circ_y = cam_bottom + cam_gap + title_h
     blocked = [
-        (int(max(8, 10 * s)), cy, gutter - int(6 * s), cy + guide_h),
+        (int(max(8, 10 * s)), cy, gutter - int(6 * s), H - top),
         (cx - 8, cy - 8, cx + cw + 8, cy + ch + 8),
         (W // 2 - int(220 * s), title_y - int(22 * s), W // 2 + int(220 * s), title_y + int(10 * s)),
         ((W - row_w) // 2 - 14, circ_y - int(6 * s), (W + row_w) // 2 + 14, circ_y + d + int(8 * s)),
@@ -175,12 +183,17 @@ def compose(cam, gesture, slots: list[str], selected: int, editing: bool, valid:
         _DECOR_IMG, _DECOR_KEY = bg, key
     canvas = _DECOR_IMG.copy()
 
-    _paste_round(canvas, cam, cx, cy, r=max(8, int(22 * s)), border=STROKE)
-    _note(canvas, gesture, cx, cy, cw, ch, s)
+    _paste_round(canvas, cam, cx, cy, r=max(8, int(22 * s)), border=None)
+    if not folder_open:
+        _note(canvas, gesture, cx, cy, cw, ch, s)
 
-    rec_rect = _guide(canvas, gesture.index, cy, s, H, gutter, hint_h, slots, shown, rec)
-    rects, title = _circles(canvas, W, H, s, d, gap, title_h, slots, selected, editing, gesture.index, cam_bottom, valid or [True] * 6, shown, cam_gap)
-    return _flush(canvas), rects, title, rec_rect
+    circle_top = _circle_top(H, s, d, title_h, cam_bottom, cam_gap)
+    rec_rect, folder_rect, thumb_rects, paths = _guide(
+        canvas, gesture.index, cy, s, gutter, slots, shown, rec, cam_bottom, H, cx, cw,
+        folder_open, takes or [], circle_top,
+    )
+    rects, title = _circles(canvas, W, H, s, d, gap, title_h, slots, selected, editing, gesture.index, cam_bottom, valid or [True] * 6, shown, cam_gap, gutter)
+    return _flush(canvas), rects, title, rec_rect, folder_rect, thumb_rects, paths
 
 
 def _mix(stops: list[tuple[int, int, int]], t: float) -> tuple[int, int, int]:
@@ -281,7 +294,15 @@ def _chord_line(k: int, n: int, name: str) -> str:
     return f"{left} = {name}"
 
 
-def _guide(canvas, playing: int, cam_y: int, s: float, H: int, gutter: int, hint_h: int, slots: list[str], shown: list[int], rec: bool) -> tuple[int, int, int, int]:
+def _circle_top(H: int, s: float, d: int, title_h: int, cam_bottom: int, cam_gap: int) -> int:
+    mid = cam_bottom + cam_gap + title_h + d // 2
+    floor = H - int(28 * s)
+    if mid + d // 2 > floor:
+        mid = floor - d // 2
+    return mid - d // 2
+
+
+def _guide(canvas, playing: int, cam_y: int, s: float, gutter: int, slots: list[str], shown: list[int], rec: bool, cam_bottom: int, window_h: int, cam_x: int, cam_w: int, folder_open: bool, takes: list, circle_top: int):
     r = max(8, int(22 * s))
     pad_x, pad_y = int(16 * s), int(16 * s)
     body, sub = 0.48 * s, 0.36 * s
@@ -302,16 +323,28 @@ def _guide(canvas, playing: int, cam_y: int, s: float, H: int, gutter: int, hint
     n_chords = max(len(shown), 1)
     block = n_chords * step + gap + len(HINTS) * extra + gap + extra + gap + rec_h
     y1 = cam_y
-    floor = H - hint_h - int(8 * s)
-    y2 = y1 + pad_y + block + pad_y
-    if y2 > floor:
-        room = max(80, floor - y1 - 2 * pad_y - rec_h)
-        step = max(13, (room - 2 * gap) // max(1, n_chords + len(HINTS) + 1))
-        extra = step
+    y2 = max(y1 + 80, window_h - cam_y)
+    inset = max(6, int(8 * s))
+    tab_h = max(11, int(16 * s))
+    thumb_h = max(36, int(54 * s))
+    label_h = max(14, int(18 * s))
+    pad_s = max(6, int(8 * s))
+    body_h = pad_s + thumb_h + label_h + pad_s
+    body_bottom = y2 - pad_y
+    body_top = body_bottom - body_h
+    tab_top = body_top - tab_h
+    if tab_top < y1 + pad_y:
+        shift = y1 + pad_y - tab_top
+        tab_top += shift
+        body_top += shift
+        body_bottom = min(y2 - pad_y, body_top + body_h)
+    content_limit = tab_top - inset
+    if y1 + pad_y + block + pad_y > content_limit:
+        room = max(64, content_limit - y1 - 2 * pad_y - rec_h)
+        step = max(12, (room - 2 * gap) // max(1, n_chords + len(HINTS) + 1))
+        extra = max(11, step - 2)
         block = n_chords * step + gap + len(HINTS) * extra + gap + extra + gap + rec_h
-        y2 = min(floor, y1 + pad_y + block + pad_y)
     _fill_round(canvas, x1, y1, x2, y2, FILL, r)
-    _stroke_round(canvas, x1, y1, x2, y2, STROKE, r, 2)
     x = x1 + pad_x
     y = y1 + pad_y + _text_size(lines[0] if lines else "1", _px(body))[1]
     for k, (line, i) in enumerate(zip(lines, shown)):
@@ -332,23 +365,160 @@ def _guide(canvas, playing: int, cam_y: int, s: float, H: int, gutter: int, hint
     mid = (by1 + by2) // 2 + int(5 * s)
     cv2.circle(canvas, (bx1 + int(18 * s), mid), max(5, int(7 * s)), REC_DOT, -1, cv2.LINE_AA)
     _label(canvas, label, (bx1 + int(32 * s), mid + size[1] // 3), 0.48 * s, BG, bold=True)
-    return (bx1, by1, bx2, by2)
+    shelf_bottom = min(cam_bottom - inset, circle_top - inset)
+    shelf_top = max(cam_y + inset, shelf_bottom - body_h)
+    folder_rect, thumb_rects, paths = _library(
+        canvas, s, x1 + pad_x, x2 - pad_x, tab_top, tab_h, body_top, body_bottom,
+        cam_x + inset, cam_x + cam_w - inset, folder_open, takes, by2 + inset, shelf_top, shelf_bottom,
+    )
+    return (bx1, by1, bx2, by2), folder_rect, thumb_rects, paths
 
 
-def _circles(canvas, W, H, s, d, gap, title_h, slots, selected, editing, playing, cam_bottom: int, valid: list[bool], shown: list[int], cam_gap: int = 0):
+def _library(canvas, s, fx1, fx2, tab_top, tab_h, body_top, body_bottom, cam_left, cam_right, folder_open, takes, clear_top, shelf_top, shelf_bottom):
+    if fx2 - fx1 < 36 or body_bottom - body_top < 24:
+        return (0, 0, 0, 0), [], []
+    tab_w = max(36, int((fx2 - fx1) * 0.5))
+    body_color = FOLDER_LIT if folder_open else FOLDER
+    tab_color = FOLDER if folder_open else FOLDER_TAB
+    _draw_folder(canvas, fx1, tab_top, fx2, body_top, body_bottom, tab_w, body_color, tab_color, max(10, int(18 * s)))
+    star_r = max(3, tab_h // 3)
+    _star(canvas, fx1 + tab_w // 2, (tab_top + body_top) // 2, star_r, STAR)
+    word = "recordings"
+    count = str(len(takes)) if takes else ""
+    scale = 0.4 * s
+    pad = int(12 * s)
+    gap = int(8 * s)
+    while scale > 0.26 * s:
+        cw = _text_size(count, _px(scale))[0] + gap if count else 0
+        if _text_size(word, _px(scale))[0] + cw <= (fx2 - fx1) - 2 * pad:
+            break
+        scale *= 0.9
+    th = _text_size(word, _px(scale))[1]
+    base = body_top + (body_bottom - body_top + th) // 2
+    _label(canvas, word, (fx1 + pad, base), scale, BG, bold=True)
+    if count:
+        cw = _text_size(count, _px(scale))[0]
+        _label(canvas, count, (fx2 - pad - cw, base), scale, BG, bold=True)
+    if tab_top - clear_top > int(70 * s):
+        span_top = clear_top + int(16 * s)
+        span = tab_top - int(14 * s) - span_top
+        if span > int(36 * s):
+            mid_x = (fx1 + fx2) // 2
+            _star(canvas, mid_x - int(16 * s), span_top + span // 3, max(4, int(6 * s)), STAR_DIM)
+            _star(canvas, mid_x + int(18 * s), span_top + 2 * span // 3, max(5, int(8 * s)), STAR)
+    thumb_rects: list[tuple[int, int, int, int]] = []
+    paths: list[str] = []
+    if folder_open and shelf_bottom - shelf_top > 24:
+        _shelf(canvas, s, shelf_top, shelf_bottom, cam_left, cam_right, takes, thumb_rects, paths)
+    return (fx1, tab_top, fx2, body_bottom), thumb_rects, paths
+
+
+def _shelf(canvas, s, top, bottom, cam_left, cam_right, takes, thumb_rects, paths) -> None:
+    thumb_w = max(64, int(96 * s))
+    thumb_h = max(36, int(54 * s))
+    label_h = max(14, int(18 * s))
+    gap = max(6, int(8 * s))
+    pad = max(6, int(8 * s))
+    inner = cam_right - cam_left
+    fit = 0
+    while fit < 5:
+        width = 2 * pad + (fit + 1) * thumb_w + fit * gap
+        if width > inner:
+            break
+        fit += 1
+    if not takes:
+        message = "no recordings yet"
+        mw = _text_size(message, _px(0.4 * s))[0] + 2 * pad + int(22 * s)
+        x2 = min(cam_right, cam_left + max(mw, thumb_w + 2 * pad))
+        if x2 - cam_left < 40:
+            return
+        curve = max(8, int(16 * s))
+        _fill_round(canvas, cam_left, top, x2, bottom, FILL, curve)
+        _star(canvas, cam_left + pad + int(6 * s), (top + bottom) // 2, max(4, int(6 * s)), STAR)
+        _fit(canvas, message, (cam_left + int(22 * s), top, x2 - pad, bottom), INK, 0.4 * s)
+        return
+    if fit <= 0:
+        return
+    extra = max(0, len(takes) - fit)
+    show_n = fit - 1 if extra else fit
+    show = takes[:show_n]
+    extra = len(takes) - len(show)
+    slots = len(show) + (1 if extra else 0)
+    if slots <= 0:
+        return
+    width = 2 * pad + slots * thumb_w + (slots - 1) * gap
+    x1, x2 = cam_left, min(cam_right, cam_left + width)
+    curve = max(8, int(16 * s))
+    _fill_round(canvas, x1, top, x2, bottom, FILL, curve)
+    ox = x1 + pad
+    oy = top + pad
+    for take in show:
+        _paste_thumb(canvas, take.thumb, ox, oy, thumb_w, thumb_h)
+        _fit(canvas, take.label, (ox, oy + thumb_h, ox + thumb_w, oy + thumb_h + label_h), INK, 0.3 * s)
+        thumb_rects.append((ox, oy, ox + thumb_w, oy + thumb_h + label_h))
+        paths.append(take.path)
+        ox += thumb_w + gap
+    if extra:
+        curve = max(8, min(thumb_w, thumb_h) // 4)
+        _fill_round(canvas, ox, oy, ox + thumb_w, oy + thumb_h, FOLDER, curve)
+        _stroke_round(canvas, ox, oy, ox + thumb_w, oy + thumb_h, FOLDER_EDGE, curve, 2)
+        _fit(canvas, f"+{extra}", (ox, oy, ox + thumb_w, oy + thumb_h), BG, 0.42 * s, bold=True)
+        thumb_rects.append((ox, oy, ox + thumb_w, oy + thumb_h))
+        paths.append(str(Path(takes[0].path).parent))
+
+
+def _paste_thumb(canvas, thumb, x, y, w, h) -> None:
+    y2, x2 = min(canvas.shape[0], y + h), min(canvas.shape[1], x + w)
+    w, h = x2 - x, y2 - y
+    if w < 4 or h < 4:
+        return
+    curve = max(6, min(w, h) // 4)
+    if thumb is not None and thumb.size:
+        frame = thumb if thumb.shape[1] == w and thumb.shape[0] == h else cv2.resize(thumb, (w, h), interpolation=cv2.INTER_AREA)
+        mask = np.zeros((h, w), np.uint8)
+        _fill_round(mask, 0, 0, w, h, 255, curve)
+        roi = canvas[y:y2, x:x2]
+        roi[:] = np.where(mask[:, :, None] > 0, frame, roi)
+    else:
+        _fill_round(canvas, x, y, x2, y2, FILL, curve)
+        _star(canvas, (x + x2) // 2, (y + y2) // 2, max(4, min(w, h) // 5), STAR_DIM)
+    _stroke_round(canvas, x, y, x2, y2, FOLDER_EDGE, curve, 2)
+
+
+def _draw_folder(canvas, x1, tab_top, x2, body_top, body_bottom, tab_w, body_color, tab_color, radius) -> None:
+    tab_w = min(tab_w, x2 - x1 - radius)
+    body_r = int(max(8, min(radius, (x2 - x1) // 3, (body_bottom - body_top) // 2)))
+    _fill_round(canvas, x1, body_top, x2, body_bottom, body_color, body_r)
+    cv2.rectangle(canvas, (x1, body_top), (x1 + tab_w, body_top + body_r), body_color, -1)
+    cv2.rectangle(canvas, (x1, tab_top), (x1 + tab_w, body_top + 2), tab_color, -1)
+    _stroke_folder(canvas, x1, tab_top, x2, body_top, body_bottom, tab_w, body_r, FOLDER_EDGE, 2)
+
+
+def _stroke_folder(img, x1, tab_top, x2, body_top, body_bottom, tab_w, body_r, color, t) -> None:
+    tab_right = x1 + tab_w
+    cv2.line(img, (x1, tab_top), (tab_right, tab_top), color, t, cv2.LINE_AA)
+    cv2.line(img, (tab_right, tab_top), (tab_right, body_top), color, t, cv2.LINE_AA)
+    cv2.line(img, (x1, tab_top), (x1, body_bottom - body_r), color, t, cv2.LINE_AA)
+    cv2.line(img, (tab_right, body_top), (x2 - body_r, body_top), color, t, cv2.LINE_AA)
+    cv2.line(img, (x2, body_top + body_r), (x2, body_bottom - body_r), color, t, cv2.LINE_AA)
+    cv2.line(img, (x1 + body_r, body_bottom), (x2 - body_r, body_bottom), color, t, cv2.LINE_AA)
+    cv2.ellipse(img, (x2 - body_r, body_top + body_r), (body_r, body_r), 270, 0, 90, color, t, cv2.LINE_AA)
+    cv2.ellipse(img, (x2 - body_r, body_bottom - body_r), (body_r, body_r), 0, 0, 90, color, t, cv2.LINE_AA)
+    cv2.ellipse(img, (x1 + body_r, body_bottom - body_r), (body_r, body_r), 90, 0, 90, color, t, cv2.LINE_AA)
+
+
+def _circles(canvas, W, H, s, d, gap, title_h, slots, selected, editing, playing, cam_bottom: int, valid: list[bool], shown: list[int], cam_gap: int = 0, gutter: int = 0):
     title = "Enter chords below"
     ts = 0.82 * s
     title_size = _text_size(title, _px(ts), True)
-    tx, ty = (W - title_size[0]) // 2, cam_bottom + cam_gap + int(10 * s)
+    tx, ty = (W - title_size[0]) // 2, cam_bottom + cam_gap + int(34 * s)
     _label(canvas, title, (tx, ty), ts, INK, script=True, bold=True)
     title_rect = (tx, ty - title_size[1], tx + title_size[0], ty + 6)
 
     n = max(len(shown), 1)
     total = n * d + (n - 1) * gap
     x0 = (W - total) // 2
-    mid_y = cam_bottom + cam_gap + title_h + d // 2
-    if mid_y + d // 2 > H - int(28 * s):
-        mid_y = H - int(28 * s) - d // 2
+    mid_y = _circle_top(H, s, d, title_h, cam_bottom, cam_gap) + d // 2
     blink = editing and int(time.time() * 2) % 2 == 0
     rects = [(0, 0, 0, 0)] * 6
     for k, i in enumerate(shown):
@@ -375,7 +545,11 @@ def _circles(canvas, W, H, s, d, gap, title_h, slots, selected, editing, playing
             )
     hint = "space / right arrow = next   Enter hides empty"
     hint_size = _text_size(hint, _px(0.4 * s))
-    _label(canvas, hint, ((W - hint_size[0]) // 2, H - int(16 * s) - 2), 0.4 * s, HINT)
+    hx = (W - hint_size[0]) // 2
+    if gutter:
+        hx = max(hx, gutter + int(8 * s))
+    hx = min(hx, max(gutter + int(6 * s), W - int(10 * s) - hint_size[0]))
+    _label(canvas, hint, (hx, H - int(16 * s) - 2), 0.4 * s, HINT)
     return rects, title_rect
 
 
@@ -402,6 +576,9 @@ def _note(canvas, gesture, x, y, w, h, s: float) -> None:
 
 
 def _fill_round(img, x1, y1, x2, y2, color, r) -> None:
+    if r <= 0:
+        cv2.rectangle(img, (x1, y1), (x2, y2), color, -1)
+        return
     r = int(max(1, min(r, (x2 - x1) // 2, (y2 - y1) // 2)))
     cv2.rectangle(img, (x1 + r, y1), (x2 - r, y2), color, -1)
     cv2.rectangle(img, (x1, y1 + r), (x2, y2 - r), color, -1)
@@ -410,6 +587,9 @@ def _fill_round(img, x1, y1, x2, y2, color, r) -> None:
 
 
 def _stroke_round(img, x1, y1, x2, y2, color, r, t) -> None:
+    if r <= 0:
+        cv2.rectangle(img, (x1, y1), (x2, y2), color, t)
+        return
     r = int(max(1, min(r, (x2 - x1) // 2, (y2 - y1) // 2)))
     cv2.line(img, (x1 + r, y1), (x2 - r, y1), color, t, cv2.LINE_AA)
     cv2.line(img, (x1 + r, y2), (x2 - r, y2), color, t, cv2.LINE_AA)
@@ -430,8 +610,14 @@ def _paste_round(dst, src, x, y, r, border) -> None:
     if h < 2 or w < 2:
         return
     src = src[:h, :w]
+    if r <= 0:
+        dst[y : y + h, x : x + w] = src
+        if border is not None:
+            _stroke_round(dst, x, y, x + w, y + h, border, 0, 2)
+        return
     mask = np.zeros((h, w), np.uint8)
     _fill_round(mask, 0, 0, w, h, 255, r)
     roi = dst[y : y + h, x : x + w]
     roi[:] = np.where(mask[:, :, None] > 0, src, roi)
-    _stroke_round(dst, x, y, x + w, y + h, border, r, 2)
+    if border is not None:
+        _stroke_round(dst, x, y, x + w, y + h, border, r, 2)
